@@ -4,6 +4,8 @@ import time
 import json
 import os
 import re
+import urllib.request
+import urllib.parse
 from datetime import datetime
 from typing import List, Dict, Optional, Any
 from fastapi import FastAPI, Request
@@ -13,22 +15,24 @@ from pydantic import BaseModel
 app = FastAPI(title="Genesis_Ghost_Core", version="9.0.0-Pure")
 
 # ============================================================
-# MÉMOIRE PERSISTANTE
+# MÉMOIRE PERSISTANTE & BASE DE CONNAISSANCES LOCALE
 # ============================================================
 
 class MemoryCore:
-    def __init__(self, memory_file: str = "ghost_memory.json"):
+    def __init__(self, memory_file: str = "ghost_memory.json", knowledge_file: str = "ghost_knowledge.json", knowledge_dir: str = "knowledge"):
         self.memory_file = memory_file
+        self.knowledge_file = knowledge_file
+        self.knowledge_dir = knowledge_dir
         self.short_term: List[Dict] = []          # conversation récente
         self.max_short_term = 20
         self.data = self._load()
+        self.knowledge_entries: List[Dict[str, Any]] = self._load_knowledge()
 
     def _load(self) -> dict:
         if os.path.exists(self.memory_file):
             try:
                 with open(self.memory_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
-                # Compatibilité si "facts" était un dict dans une ancienne version
                 if isinstance(loaded.get("facts"), dict):
                     loaded["facts"] = [
                         {"key": k, "value": v, "keywords": self._extract_keywords(f"{k} {v}")}
@@ -49,6 +53,94 @@ class MemoryCore:
             "preferences": {},
             "history_summary": []
         }
+
+    def _load_knowledge(self) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+
+        # 1. Fichier JSON de connaissances (ex: [{"title": "...", "content": "..."}])
+        if os.path.exists(self.knowledge_file):
+            try:
+                with open(self.knowledge_file, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, list):
+                    for idx, item in enumerate(raw):
+                        if isinstance(item, dict) and item.get("content"):
+                            title = str(item.get("title") or f"Note #{idx + 1}")
+                            content = str(item["content"]).strip()
+                            entries.append({
+                                "source": f"{self.knowledge_file}:{title}",
+                                "content": content,
+                                "keywords": self._extract_keywords(f"{title} {content}")
+                            })
+                elif isinstance(raw, dict):
+                    for title, content in raw.items():
+                        text_val = str(content).strip()
+                        if text_val:
+                            entries.append({
+                                "source": f"{self.knowledge_file}:{title}",
+                                "content": text_val,
+                                "keywords": self._extract_keywords(f"{title} {text_val}")
+                            })
+            except Exception:
+                pass
+
+        # 2. Dossier de notes locales (.txt / .json)
+        if os.path.isdir(self.knowledge_dir):
+            try:
+                for fname in sorted(os.listdir(self.knowledge_dir)):
+                    fpath = os.path.join(self.knowledge_dir, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    if fname.endswith(".txt"):
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            text = f.read().strip()
+                        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+                        for p in paragraphs:
+                            entries.append({
+                                "source": fname,
+                                "content": p,
+                                "keywords": self._extract_keywords(p)
+                            })
+                    elif fname.endswith(".json"):
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, list):
+                            for item in data:
+                                if isinstance(item, dict) and item.get("content"):
+                                    c = str(item["content"]).strip()
+                                    entries.append({
+                                        "source": fname,
+                                        "content": c,
+                                        "keywords": self._extract_keywords(c)
+                                    })
+            except Exception:
+                pass
+
+        return entries
+
+    def reload_knowledge(self) -> int:
+        self.knowledge_entries = self._load_knowledge()
+        return len(self.knowledge_entries)
+
+    def search_knowledge(self, query: str, limit: int = 3) -> List[Dict[str, Any]]:
+        if not self.knowledge_entries:
+            return []
+        q_words = set(self._extract_keywords(query))
+        if not q_words:
+            return []
+
+        scored = []
+        for entry in self.knowledge_entries:
+            kw = set(entry.get("keywords", []))
+            content_lower = entry["content"].lower()
+            overlap = len(q_words & kw)
+            substring_hits = sum(1 for w in q_words if w in content_lower)
+            score = overlap * 2 + substring_hits
+            if score > 0:
+                scored.append((score, entry))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored[:limit]]
 
     def save(self):
         with open(self.memory_file, "w", encoding="utf-8") as f:
@@ -80,7 +172,6 @@ class MemoryCore:
     def add_fact(self, value: str, key: Optional[str] = None):
         keywords = self._extract_keywords(value)
         entry_key = key or (keywords[0] if keywords else "fait")
-        # Évite les doublons exacts
         for item in self.data["facts"]:
             if item["value"].lower() == value.lower():
                 return
@@ -145,12 +236,62 @@ class MemoryCore:
 
 
 # ============================================================
-# MOTEUR DE RAISONNEMENT
+# MOTEUR DE RAISONNEMENT & RECHERCHE WEB DIRECTE
 # ============================================================
 
 class ReasoningEngine:
     def __init__(self, memory: MemoryCore):
         self.memory = memory
+
+    def _clean_search_query(self, text: str) -> str:
+        cleaned = re.sub(
+            r"^(c'est quoi|qu'est-ce que|qui est|où se trouve|comment|pourquoi|dis-moi|cherche|explique)\s+",
+            "",
+            text.strip(),
+            flags=re.IGNORECASE
+        )
+        return cleaned.strip(" ?.!").strip() or text.strip()
+
+    def search_web(self, query: str) -> Optional[str]:
+        clean_q = self._clean_search_query(query)
+        if len(clean_q) < 2:
+            return None
+
+        headers = {"User-Agent": "GenesisGhostCore/9.0 (Local Assistant)"}
+
+        # 1. Recherche Wikipédia FR (résumé direct)
+        try:
+            encoded = urllib.parse.quote(clean_q)
+            url = f"https://fr.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                extract = data.get("extract", "").strip()
+                title = data.get("title", clean_q)
+                if extract and data.get("type") != "disambiguation":
+                    sentences = re.split(r"(?<=[.!?])\s+", extract)
+                    short_summary = " ".join(sentences[:3]).strip()
+                    return f"[{title} — Wikipédia]\n{short_summary}"
+        except Exception:
+            pass
+
+        # 2. Repli sur DuckDuckGo Instant Answer
+        try:
+            encoded = urllib.parse.quote(clean_q)
+            url = f"https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                abstract = data.get("AbstractText", "").strip()
+                heading = data.get("Heading", clean_q)
+                if abstract:
+                    sentences = re.split(r"(?<=[.!?])\s+", abstract)
+                    short_summary = " ".join(sentences[:3]).strip()
+                    return f"[{heading} — Web]\n{short_summary}"
+        except Exception:
+            pass
+
+        return None
 
     def try_math(self, text: str) -> Optional[str]:
         # Nettoyage basique
@@ -186,6 +327,10 @@ class ReasoningEngine:
     def try_learn(self, text: str) -> Optional[str]:
         lower = text.lower().strip()
 
+        if lower in ["recharge connaissances", "reload knowledge", "actualise les notes"]:
+            count = self.memory.reload_knowledge()
+            return f"Base de connaissances rechargée : {count} extrait(s) disponible(s)."
+
         # "Je m'appelle X" / "Mon nom est X"
         m = re.search(r"(?:je m'appelle|mon nom est|appelle[- ]moi)\s+([a-zA-ZÀ-ÿ\- ]{2,30})", lower)
         if m:
@@ -214,8 +359,12 @@ class ReasoningEngine:
         lower = text.lower()
         if any(w in lower for w in ["que sais-tu", "que retiens-tu", "rappelle-toi", "souviens-toi de", "qu'est-ce que tu sais sur"]):
             results = self.memory.search_memory(text)
-            if results:
-                return "Voici ce que je retiens :\n- " + "\n- ".join(results[:10])
+            kb_hits = self.memory.search_knowledge(text, limit=2)
+            lines = list(results[:6])
+            for hit in kb_hits:
+                lines.append(f"Source ({hit['source']}) : {hit['content']}")
+            if lines:
+                return "Voici ce que je retiens :\n- " + "\n- ".join(lines[:10])
             return "Je n’ai encore rien de précis en mémoire sur ce sujet."
 
         # Question directe sur le nom
@@ -259,7 +408,7 @@ class ResponseGenerator:
         if any(w in lower for w in ["qui es-tu", "tu es qui", "présente-toi", "c'est quoi ton nom"]):
             return (
                 "Je suis Genesis Ghost Core, version pure. "
-                "Je n’utilise aucun serveur externe. "
+                "Je n’utilise aucun serveur externe d'IA. "
                 "Tout ce que je sais et tout ce que j’apprends reste ici, sous ton contrôle."
             )
 
@@ -269,11 +418,21 @@ class ResponseGenerator:
                 "Je peux :\n"
                 "• Faire des calculs simples\n"
                 "• Mémoriser des faits et des concepts (« souviens-toi que… », « apprends que… »)\n"
+                "• Puiser dans ta base de connaissances locale (ghost_knowledge.json / dossier knowledge/)\n"
+                "• Chercher des informations directes sur le web si je ne les ai pas en local\n"
                 "• Me souvenir de ton nom et de tes préférences\n"
-                "• Rappeler ce que j’ai appris\n"
-                "• Discuter en gardant le contexte de la conversation\n\n"
-                "Je n’ai pas de connexion à des modèles externes. Tout tourne localement."
+                "• Rappeler ce que j’ai appris\n\n"
+                "Aucune API d'IA externe. Tout est géré par ton propre noyau."
             )
+
+        # Recherche prioritaire dans la base de connaissances locale pour répondre aux questions
+        kb_matches = self.memory.search_knowledge(user_text, limit=2)
+        if kb_matches:
+            top = kb_matches[0]
+            if len(kb_matches) > 1:
+                second = kb_matches[1]["content"]
+                return f"{top['content']}\n\nComplément ({kb_matches[1]['source']}) : {second}"
+            return top["content"]
 
         # Si un mot de la phrase correspond à un souvenir déjà enregistré, Ghost le réactive
         matched = self.memory.search_memory(user_text)
@@ -311,6 +470,15 @@ class GhostCore:
         self.generator = ResponseGenerator(self.memory)
         self.evolution_cycles = 0
 
+    def _is_factual_or_open_question(self, text: str) -> bool:
+        t = text.lower().strip()
+        question_starters = (
+            "c'est quoi", "qu'est-ce que", "qui est", "où est", "où se trouve",
+            "comment", "pourquoi", "quand", "combien", "cherche", "explique",
+            "définis", "parle-moi de", "infos sur", "info sur"
+        )
+        return "?" in t or any(t.startswith(s) for s in question_starters)
+
     def process(self, text: str) -> str:
         text = text.strip()
         if not text:
@@ -337,7 +505,29 @@ class GhostCore:
             self.memory.add_message("assistant", math_result)
             return math_result
 
-        # 4. Génération générale
+        # 4. Base de connaissances locale
+        kb_matches = self.memory.search_knowledge(text, limit=2)
+        if kb_matches:
+            top = kb_matches[0]
+            response = top["content"] if len(kb_matches) == 1 else f"{top['content']}\n\nComplément ({kb_matches[1]['source']}) : {kb_matches[1]['content']}"
+            self.memory.add_message("assistant", response)
+            return response
+
+        # 5. Mémoire enregistrée (faits / concepts)
+        mem_matches = self.memory.search_memory(text)
+        if mem_matches and not self._is_factual_or_open_question(text):
+            response = f"Ça me rappelle : {mem_matches[0]}. Tu veux qu'on creuse ça ?"
+            self.memory.add_message("assistant", response)
+            return response
+
+        # 6. Recherche web directe si c'est une question ouverte ou un sujet inconnu
+        if self._is_factual_or_open_question(text) or len(self.memory._extract_keywords(text)) >= 2:
+            web_result = self.reasoner.search_web(text)
+            if web_result:
+                self.memory.add_message("assistant", web_result)
+                return web_result
+
+        # 7. Génération générale
         response = self.generator.generate(text)
         self.memory.add_message("assistant", response)
         return response
