@@ -27,12 +27,24 @@ class MemoryCore:
         if os.path.exists(self.memory_file):
             try:
                 with open(self.memory_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                # Compatibilité si "facts" était un dict dans une ancienne version
+                if isinstance(loaded.get("facts"), dict):
+                    loaded["facts"] = [
+                        {"key": k, "value": v, "keywords": self._extract_keywords(f"{k} {v}")}
+                        for k, v in loaded["facts"].items()
+                    ]
+                loaded.setdefault("user_profile", {})
+                loaded.setdefault("facts", [])
+                loaded.setdefault("concepts", {})
+                loaded.setdefault("preferences", {})
+                loaded.setdefault("history_summary", [])
+                return loaded
             except Exception:
                 pass
         return {
             "user_profile": {},
-            "facts": {},
+            "facts": [],
             "concepts": {},
             "preferences": {},
             "history_summary": []
@@ -41,6 +53,16 @@ class MemoryCore:
     def save(self):
         with open(self.memory_file, "w", encoding="utf-8") as f:
             json.dump(self.data, f, indent=2, ensure_ascii=False)
+
+    def _extract_keywords(self, text: str) -> List[str]:
+        stopwords = {
+            "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "ou",
+            "est", "sont", "a", "ai", "as", "ont", "je", "tu", "il", "elle", "nous",
+            "vous", "ils", "elles", "que", "qui", "quoi", "sur", "dans", "pour",
+            "avec", "mon", "ma", "mes", "ton", "ta", "tes", "ce", "cette", "ces"
+        }
+        words = re.findall(r"[a-zA-ZÀ-ÿ0-9_]{3,}", text.lower())
+        return list(dict.fromkeys(w for w in words if w not in stopwords))
 
     def add_message(self, role: str, content: str):
         self.short_term.append({
@@ -55,40 +77,70 @@ class MemoryCore:
         self.data["user_profile"][key] = value
         self.save()
 
-    def add_fact(self, key: str, value: str):
-        self.data["facts"][key.lower()] = value
+    def add_fact(self, value: str, key: Optional[str] = None):
+        keywords = self._extract_keywords(value)
+        entry_key = key or (keywords[0] if keywords else "fait")
+        # Évite les doublons exacts
+        for item in self.data["facts"]:
+            if item["value"].lower() == value.lower():
+                return
+        self.data["facts"].append({
+            "key": entry_key,
+            "value": value,
+            "keywords": keywords,
+            "time": datetime.now().isoformat()
+        })
         self.save()
 
     def add_concept(self, name: str, description: str):
-        self.data["concepts"][name.lower()] = description
+        self.data["concepts"][name.lower()] = {
+            "description": description,
+            "keywords": self._extract_keywords(f"{name} {description}"),
+            "time": datetime.now().isoformat()
+        }
         self.save()
 
     def get_user_name(self) -> Optional[str]:
         return self.data["user_profile"].get("name")
 
     def get_fact(self, key: str) -> Optional[str]:
-        return self.data["facts"].get(key.lower())
+        for item in self.data["facts"]:
+            if item.get("key", "").lower() == key.lower():
+                return item.get("value")
+        return None
 
     def search_memory(self, query: str) -> List[str]:
-        results = []
-        q = query.lower()
-        for k, v in self.data["facts"].items():
-            if q in k or q in v.lower():
-                results.append(f"Fait : {k} → {v}")
-        for k, v in self.data["concepts"].items():
-            if q in k or q in v.lower():
-                results.append(f"Concept : {k} → {v}")
+        q_words = set(self._extract_keywords(query))
+        q_lower = query.lower()
+        scored = []
+
+        for item in self.data["facts"]:
+            val = item["value"]
+            kw = set(item.get("keywords", []))
+            score = len(q_words & kw) + (2 if any(w in val.lower() for w in q_words) else 0)
+            if score > 0 or (not q_words and "que sais-tu" in q_lower):
+                scored.append((max(score, 1), f"Fait : {val}"))
+
+        for name, info in self.data["concepts"].items():
+            desc = info["description"] if isinstance(info, dict) else str(info)
+            kw = set(info["keywords"]) if isinstance(info, dict) else set()
+            score = len(q_words & kw) + (2 if name in q_lower else 0)
+            if score > 0:
+                scored.append((score, f"Concept ({name}) : {desc}"))
+
         for k, v in self.data["user_profile"].items():
-            if q in k or q in str(v).lower():
-                results.append(f"Profil : {k} → {v}")
-        return results
+            if any(w in f"{k} {v}".lower() for w in q_words):
+                scored.append((1, f"Profil ({k}) : {v}"))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [txt for _, txt in scored]
 
     def get_context_summary(self) -> str:
         parts = []
         if self.data["user_profile"]:
             parts.append("Profil utilisateur : " + ", ".join(f"{k}={v}" for k, v in self.data["user_profile"].items()))
         if self.data["facts"]:
-            parts.append("Faits connus : " + "; ".join(f"{k}: {v}" for k, v in list(self.data["facts"].items())[-8:]))
+            parts.append("Faits connus : " + "; ".join(f"{item['key']}: {item['value']}" for item in self.data["facts"][-8:]))
         return " | ".join(parts) if parts else "Aucune information persistante."
 
 
@@ -145,9 +197,7 @@ class ReasoningEngine:
         m = re.search(r"(?:souviens[- ]toi que|apprends que|retiens que|mémorise que)\s+(.+)", lower)
         if m:
             fact = m.group(1).strip()
-            # Essaie d'extraire une clé simple
-            key = fact.split()[0] if fact else "info"
-            self.memory.add_fact(key, fact)
+            self.memory.add_fact(fact)
             return f"C’est noté. J’ai mémorisé : « {fact} »."
 
         # "Apprends le concept X : description"
@@ -225,6 +275,11 @@ class ResponseGenerator:
                 "Je n’ai pas de connexion à des modèles externes. Tout tourne localement."
             )
 
+        # Si un mot de la phrase correspond à un souvenir déjà enregistré, Ghost le réactive
+        matched = self.memory.search_memory(user_text)
+        if matched:
+            return f"Ça me rappelle : {matched[0]}. Tu veux qu'on creuse ça ?"
+
         # Réponses par défaut plus riches
         defaults = [
             "Je t’écoute. Développe un peu plus.",
@@ -235,7 +290,7 @@ class ResponseGenerator:
         ]
 
         # Petite variation selon le contexte
-        if len(self.memory.short_term) > 4:
+        if len(self.memory.short_term) > 6 and random.random() < 0.35:
             return random.choice([
                 "On avance. Continue.",
                 "Je suis toujours dans le fil de la conversation. Que veux-tu faire ensuite ?",
@@ -462,6 +517,3 @@ async def pulse(payload: GhostRequest):
         "cycles": ghost.evolution_cycles,
         "memory_size": len(ghost.memory.short_term)
     }
-
-
-# Pour lancer : uvicorn nom_du_fichier:app --reload
